@@ -173,6 +173,6 @@ unlock the most calls"), ML recommendations.
   FilmFreeway's permission.
 - Cost: owner-approved pools replace the single EUR 5 cap (Exa 9/month,
   everything else EUR 5 with a EUR 3 target). Since 2026-10-03 the owner
-  asked for zero spend: Exa is off and only free tiers are used.
+  asked for zero spend: Exa is not off because of 10 free dollars credits are given every month and only free tiers are used.
 - "Coverage beyond 100 opportunities" was never the real state; progress is
   tracked with the measurements above.
