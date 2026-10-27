@@ -1,0 +1,38 @@
+name: CineRadar scanner regression tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "lib/ingest-payload.mjs"
+      - "scripts/cineradar/http.mjs"
+      - "scripts/cineradar/supabase.mjs"
+      - "scripts/cineradar/monitor.mjs"
+      - "tests/scanner-resilience.test.mjs"
+      - ".github/workflows/scanner-tests.yml"
+  pull_request:
+    paths:
+      - "lib/ingest-payload.mjs"
+      - "scripts/cineradar/http.mjs"
+      - "scripts/cineradar/supabase.mjs"
+      - "scripts/cineradar/monitor.mjs"
+      - "tests/scanner-resilience.test.mjs"
+      - ".github/workflows/scanner-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  scanner-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          package-manager-cache: false
+      # Native Node tests with simulated HTTP/DB responses: no credentials,
+      # third-party packages, paid API calls, or production writes.
+      - run: node --test tests/scanner-resilience.test.mjs

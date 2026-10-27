@@ -330,35 +330,35 @@ try {
     }
     const startedAt = new Date().toISOString();
     const sourceUrl = canonicalizeUrl(requestUrl);
-    const permission = isBlockedHost(requestUrl)
-      ? { allowed: false, reason: "HOST_BLOCKS_AUTOMATION" }
-      : await robotsAllowed(requestUrl);
-    if (!permission.allowed) {
-      gate.robotsBlocked += 1;
-      recordRejection(metrics, permission.reason);
-      // Unreachable robots.txt is transient; an explicit disallow is not. A
-      // host name that fails to resolve on two checks in a row is a lapsed
-      // domain: it leaves the rotation (DEAD_DOMAIN; the name resolver may
-      // find the series' new site).
-      const deadDomain = permission.reason === "DNS_NOT_FOUND" && Number(source.consecutive_failures ?? 0) >= 1
-        && /DNS_NOT_FOUND/.test(String(source.health_message ?? ""));
-      const blocked = deadDomain || !["ROBOTS_UNREACHABLE", "DNS_NOT_FOUND"].includes(permission.reason);
-      await updateSource(source, blocked
-        ? { checkedAt: startedAt, blocked: true, reason: deadDomain ? "DEAD_DOMAIN" : permission.reason }
-        : { checkedAt: startedAt, failed: true, error: permission.reason });
-      await recordAttempt(source, {
-        status: blocked ? "blocked" : "failed",
-        request_count: 1,
-        result_count: 0,
-        candidate_count: 0,
-        started_at: startedAt,
-        finished_at: new Date().toISOString(),
-        request_url: requestUrl,
-        error: permission.reason,
-      });
-      return { ok: false, changed: false, childPages: 0, newCandidateCount: 0 };
-    }
     try {
+      const permission = isBlockedHost(requestUrl)
+        ? { allowed: false, reason: "HOST_BLOCKS_AUTOMATION" }
+        : await robotsAllowed(requestUrl);
+      if (!permission.allowed) {
+        gate.robotsBlocked += 1;
+        recordRejection(metrics, permission.reason);
+        // Unreachable robots.txt is transient; an explicit disallow is not. A
+        // host name that fails to resolve on two checks in a row is a lapsed
+        // domain: it leaves the rotation (DEAD_DOMAIN; the name resolver may
+        // find the series' new site).
+        const deadDomain = permission.reason === "DNS_NOT_FOUND" && Number(source.consecutive_failures ?? 0) >= 1
+          && /DNS_NOT_FOUND/.test(String(source.health_message ?? ""));
+        const blocked = deadDomain || !["ROBOTS_UNREACHABLE", "DNS_NOT_FOUND"].includes(permission.reason);
+        await updateSource(source, blocked
+          ? { checkedAt: startedAt, blocked: true, reason: deadDomain ? "DEAD_DOMAIN" : permission.reason }
+          : { checkedAt: startedAt, failed: true, error: permission.reason });
+        await recordAttempt(source, {
+          status: blocked ? "blocked" : "failed",
+          request_count: 1,
+          result_count: 0,
+          candidate_count: 0,
+          started_at: startedAt,
+          finished_at: new Date().toISOString(),
+          request_url: requestUrl,
+          error: permission.reason,
+        });
+        return { ok: false, changed: false, childPages: 0, newCandidateCount: 0 };
+      }
       // Link-window adapters need the body to advance through different child
       // windows even when the directory hash itself is unchanged.
       const parent = await fetchSourcePage(
