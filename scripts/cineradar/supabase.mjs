@@ -29,6 +29,14 @@ async function supabaseResponse(path, init = {}) {
   return fetchWithTimeout(`${base}/rest/v1/${path}`, {
     ...init,
     headers: { ...headers(init.prefer), ...(init.headers ?? {}) },
+  }, config.timeoutMs, async (response) => {
+    // Keep the timeout active until the body has arrived, not just headers.
+    const body = await response.text();
+    return new Response([204, 205, 304].includes(response.status) ? null : body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
   });
 }
 
@@ -51,31 +59,34 @@ export async function selectIn(table, select, column, values, { chunk = 100 } = 
   return rows;
 }
 
-const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * One PostgREST request. A dropped connection ("fetch failed") or a gateway
- * hiccup (429/502/503/504) is retried up to three times with backoff: a
+ * hiccup (429/500/502/503/504) is retried up to three times with backoff: a
  * single transient network error used to abort a 30-minute monitor run.
  */
-export async function supabase(path, init = {}) {
+export async function supabase(path, init = {}, { request = supabaseResponse, wait = sleep } = {}) {
   for (let attempt = 1; ; attempt += 1) {
     let response;
+    let detail;
     try {
-      response = await supabaseResponse(path, init);
+      response = await request(path, init);
+      // A reset after headers (or a truncated JSON body) is still a failed
+      // request. Previously this happened outside the retry protection.
+      if (response.ok) return await parseSupabasePayload(response);
+      detail = await response.text();
     } catch (error) {
       if (attempt >= 4) throw error;
-      await sleep(1000 * 2 ** (attempt - 1));
+      await wait(1000 * 2 ** (attempt - 1));
       continue;
     }
     if (RETRYABLE_STATUS.has(response.status) && attempt < 4) {
-      await response.text().catch(() => "");
-      await sleep(1000 * 2 ** (attempt - 1));
+      await wait(1000 * 2 ** (attempt - 1));
       continue;
     }
-    if (!response.ok) throw new Error(`Supabase ${response.status}: ${await response.text()}`);
-    return parseSupabasePayload(response);
+    throw new Error(`Supabase ${response.status}: ${detail}`);
   }
 }
 
@@ -87,23 +98,19 @@ export async function parseSupabasePayload(response) {
 
 export async function supportsIntegritySchema() {
   if (integritySchemaConfirmed) return true;
-  const response = await supabaseResponse("opportunities?select=canonical_key&limit=1");
-  if (response.ok) {
-    await response.body?.cancel?.().catch?.(() => {});
+  try {
+    await supabase("opportunities?select=canonical_key&limit=1");
     integritySchemaConfirmed = true;
     return true;
+  } catch (error) {
+    const detail = String(error.message);
+    if (
+      /^Supabase 400:/i.test(detail)
+      && /canonical_key/i.test(detail)
+      && /(?:does not exist|schema cache|42703|PGRST)/i.test(detail)
+    ) return false;
+    throw new Error(`Unable to inspect Supabase integrity schema: ${detail}`);
   }
-  const detail = await response.text();
-  if (
-    response.status === 400
-    && /canonical_key/i.test(detail)
-    && /(?:does not exist|schema cache|42703|PGRST)/i.test(detail)
-  ) {
-    return false;
-  }
-  throw new Error(
-    `Unable to inspect Supabase integrity schema (${response.status}): ${detail.slice(0, 300)}`,
-  );
 }
 
 export async function assertOperationalSchema() {

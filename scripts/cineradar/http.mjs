@@ -1,10 +1,10 @@
 import { config } from "./config.mjs";
 
-export async function fetchWithTimeout(url, init = {}, timeoutMs = config.timeoutMs) {
+export async function fetchWithTimeout(url, init = {}, timeoutMs = config.timeoutMs, consume = (response) => response) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await consume(await fetch(url, { ...init, signal: controller.signal }));
   } finally {
     clearTimeout(timer);
   }
