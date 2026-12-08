@@ -81,9 +81,15 @@ export async function processFetchedPage({
         rawItems = deterministic.records;
         incrementMetric(metrics, "deterministic", rawItems.length);
       } else {
-        if (!claimLlmCall()) {
-          const error = new Error("LLM run limit reached; deterministic extraction was ambiguous");
-          error.code = "LLM_RUN_LIMIT";
+        // true = go ahead; false = the run's own limit; a string = why not
+        // (LLM_PROVIDER_EXHAUSTED: no free capacity is left today).
+        const claim = claimLlmCall();
+        if (claim !== true) {
+          const exhausted = claim === "LLM_PROVIDER_EXHAUSTED";
+          const error = new Error(exhausted
+            ? "No LLM capacity left for this run; deterministic extraction was ambiguous"
+            : "LLM run limit reached; deterministic extraction was ambiguous");
+          error.code = exhausted ? "LLM_PROVIDER_EXHAUSTED" : "LLM_RUN_LIMIT";
           throw error;
         }
         incrementMetric(metrics, "llm_calls");

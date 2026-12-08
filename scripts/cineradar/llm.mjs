@@ -85,9 +85,26 @@ export function parseExtractionPayload(value) {
 const MAX_OUTPUT_TOKENS = 2500;
 const THROTTLE_RETRIES = 3;
 const THROTTLE_BACKOFF_MS = 4000;
+const CLOUDFLARE_DAILY_BLOCKS_TO_STOP = 3;
 let cloudflareExhausted = false;
+let cloudflareDailyBlocks = 0;
 let groqUnavailable = false;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Whether no configured provider can take another page in this run
+ * (Cloudflare's daily allowance used, every Groq model's quota used). The
+ * caller stops claiming LLM calls instead of spending them on refusals.
+ */
+export function llmCapacityExhausted({
+  cloudflareReady = Boolean(config.cloudflareAccountId && config.cloudflareApiToken),
+  groqReady = Boolean(config.groqFallbackEnabled && config.groqApiKey),
+  cloudflareUsed = cloudflareExhausted,
+  groqUsed = groqUnavailable,
+} = {}) {
+  if (!cloudflareReady && !groqReady) return false; // nothing configured: not a capacity question
+  return (!cloudflareReady || cloudflareUsed) && (!groqReady || groqUsed);
+}
 
 /**
  * Workers AI includes 10,000 neurons a day at no charge on every plan. While
@@ -130,27 +147,41 @@ async function cloudflare(messages, context) {
     inputTokens: estimateMessageTokens(messages),
     outputTokens: MAX_OUTPUT_TOKENS,
   });
-  const reservation = await reserveProviderUsage({
-    idempotencyKey: usageIdempotencyKey([
-      context.runId,
-      "cloudflare",
-      context.operation,
-      context.url,
-      context.contentHash,
-    ]),
-    runId: context.runId,
-    provider: "cloudflare",
-    operation: context.operation,
-    model: config.cloudflareModel,
-    reservedCostEur: cloudflareCharge(reservedUsage.cost_eur),
-    usageUnits: {
-      reserved_input_tokens: reservedUsage.input_tokens,
-      reserved_output_tokens: reservedUsage.output_tokens,
-      reserved_neurons: reservedUsage.neurons,
-    },
-    dailyUsageLimit: config.cloudflareDailyNeuronLimit,
-    metadata: { source_url: context.url },
-  });
+  let reservation;
+  try {
+    reservation = await reserveProviderUsage({
+      idempotencyKey: usageIdempotencyKey([
+        context.runId,
+        "cloudflare",
+        context.operation,
+        context.url,
+        context.contentHash,
+      ]),
+      runId: context.runId,
+      provider: "cloudflare",
+      operation: context.operation,
+      model: config.cloudflareModel,
+      reservedCostEur: cloudflareCharge(reservedUsage.cost_eur),
+      usageUnits: {
+        reserved_input_tokens: reservedUsage.input_tokens,
+        reserved_output_tokens: reservedUsage.output_tokens,
+        reserved_neurons: reservedUsage.neurons,
+      },
+      dailyUsageLimit: config.cloudflareDailyNeuronLimit,
+      metadata: { source_url: context.url },
+    });
+    cloudflareDailyBlocks = 0;
+  } catch (error) {
+    // The daily neuron limit refuses pages one by one (a small page may still
+    // fit after a large one). Three refusals in a row: the day's allowance is
+    // used, so later pages stop asking the ledger (about 100 wasted requests
+    // in every evening run).
+    if (error?.code === "BUDGET_BLOCKED" && error?.reason === "daily-provider-limit") {
+      cloudflareDailyBlocks += 1;
+      if (cloudflareDailyBlocks >= CLOUDFLARE_DAILY_BLOCKS_TO_STOP) cloudflareExhausted = true;
+    }
+    throw error;
+  }
   let finalized = false;
   try {
     let response;

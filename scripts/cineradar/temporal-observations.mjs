@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
 
+import { mapPool } from "./http.mjs";
 import { supabase } from "./supabase.mjs";
 import { canonicalizeUrl } from "./web-validation.mjs";
 
 const MAX_RECORDS_PER_RUN = 1_000;
+// Organizer, series and edition keys all start from the page's host, so
+// records of different hosts never write the same rows: hosts are handled a
+// few at a time, the records of one host in order.
+const HOST_CONCURRENCY = 6;
 const DIRECTORY_FAMILIES = new Set(["structured-festival", "opportunity-directory", "news-feed"]);
 const VALID_URL_STATUSES = new Set(["verified", "redirected"]);
 const DEADLINE_STATUSES_WITH_DATE = new Set(["confirmed", "estimated"]);
@@ -371,7 +376,7 @@ export async function persistTemporalObservations(
     conflictsObserved: 0,
   };
 
-  for (const record of records) {
+  const observe = async (record) => {
     const stored = rowsByKey.get(record?.canonical_key);
     if (!stored?.id || !record?.canonical_key) {
       throw new Error(`TEMPORAL_STORED_OPPORTUNITY_MISSING: ${record?.canonical_key ?? "unknown"}`);
@@ -455,7 +460,7 @@ export async function persistTemporalObservations(
       if (!OBSERVATION_RULE_REFUSAL.test(String(error.message))) throw error;
       console.warn(`Observation skipped for ${record.canonical_key}: ${String(error.message).slice(0, 160)}`);
       counts.observationsRefused += 1;
-      continue;
+      return;
     }
     if (result?.inserted === true) counts.observationsInserted += 1;
     else if (result?.idempotent_replay === true) counts.observationsReplayed += 1;
@@ -464,6 +469,14 @@ export async function persistTemporalObservations(
     counts.organizersCreated += Number(entities?.organizerCreated ?? false);
     counts.seriesCreated += Number(entities?.seriesCreated ?? false);
     counts.editionsCreated += Number(entities?.editionCreated ?? false);
+  };
+  const byHost = new Map();
+  for (const record of records) {
+    const host = hostOf(record?.source_url) ?? `key:${record?.canonical_key ?? ""}`;
+    byHost.set(host, [...(byHost.get(host) ?? []), record]);
   }
+  await mapPool([...byHost.values()], HOST_CONCURRENCY, async (group) => {
+    for (const record of group) await observe(record);
+  });
   return counts;
 }

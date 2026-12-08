@@ -15,8 +15,10 @@ import {
 import { isAiFilmText, isAiSource, scoreCallSignal } from "./call-signal.mjs";
 import { admitDiscoveryCandidates } from "./discovery-candidates.mjs";
 import { fetchWithTimeout, mapPool } from "./http.mjs";
+import { llmCapacityExhausted } from "./llm.mjs";
 import { dedupeOpportunitiesDetailed } from "./normalization.mjs";
 import {
+  BOOKKEEPING_CONCURRENCY,
   deferPageProcessing,
   fetchUrlCache,
   markPagesProcessed,
@@ -66,6 +68,15 @@ import { canonicalizeUrl } from "./web-validation.mjs";
 
 let run = null;
 const metrics = createRunMetrics("discovery");
+// Seconds spent in each phase, printed with the run summary: where a slow run
+// lost its time is then visible without reading the whole log.
+const phaseSeconds = {};
+let phaseStartedAt = Date.now();
+function endPhase(name) {
+  const now = Date.now();
+  phaseSeconds[name] = Math.round((now - phaseStartedAt) / 1000);
+  phaseStartedAt = now;
+}
 const robotsAllowed = createRobotsChecker({ userAgent: "CineRadarBot/2.0 (+https://cineradar.danielmaker.chatgpt.site)" });
 
 /** The call's own Submit/Rules/Dates subpages of a series page (robots respected). */
@@ -468,9 +479,9 @@ async function persistGapUrlSightings(candidates, batches) {
 }
 
 async function markDiscoveredUrlsProcessed(items) {
-  for (const item of items) {
+  await mapPool(items, BOOKKEEPING_CONCURRENCY, async (item) => {
     const url = canonicalizeUrl(item.page.inputUrl ?? item.page.finalUrl);
-    if (!url) continue;
+    if (!url) return;
     await supabase(`discovered_urls?canonical_url=eq.${encodeURIComponent(url)}`, {
       method: "PATCH",
       prefer: "return=minimal",
@@ -480,7 +491,7 @@ async function markDiscoveredUrlsProcessed(items) {
         content_hash: item.contentHash,
       }),
     });
-  }
+  });
 }
 
 async function creditKnownSourceYield(records, insertedKeys, processedPages) {
@@ -516,7 +527,7 @@ async function creditKnownSourceYield(records, insertedKeys, processedPages) {
   );
   if (rows.length !== ids.length) throw new Error("SOURCE_YIELD_SOURCE_MISSING");
   let uniqueDiscoveries = 0;
-  for (const source of rows) {
+  await mapPool(rows, BOOKKEEPING_CONCURRENCY, async (source) => {
     const yieldData = bySource.get(source.id);
     const successes = Number(source.successful_discoveries ?? 0) + yieldData.validated.size;
     const uniques = Number(source.unique_discoveries ?? 0) + yieldData.unique.size;
@@ -534,7 +545,7 @@ async function creditKnownSourceYield(records, insertedKeys, processedPages) {
         ...(yieldData.unique.size ? { last_new_opportunity_at: new Date().toISOString() } : {}),
       }),
     });
-  }
+  });
   return { sourcesCredited: rows.length, uniqueDiscoveries };
 }
 
@@ -542,6 +553,7 @@ try {
   // Paid acquisition is never allowed to bypass the persistent budget ledger.
   await assertTemporalSchema();
   run = await startRun("discovery");
+  phaseStartedAt = Date.now();
   const cloudflareParts = [config.cloudflareAccountId, config.cloudflareApiToken]
     .filter(Boolean).length;
   if (cloudflareParts === 1) {
@@ -608,6 +620,7 @@ try {
     config.freeProcessingLimit + paidCandidateBudget,
   );
   incrementMetric(metrics, "discovered", candidates.length);
+  endPhase("plan");
 
   const cache = await fetchUrlCache(candidates.map((candidate) => candidate.url));
   const observations = (await mapPool(candidates, config.pageFetchConcurrency, async (candidate) => {
@@ -642,6 +655,7 @@ try {
       return null;
     }
   })).filter(Boolean);
+  endPhase("fetch");
   const unchangedPages = observations.filter((item) => item.unchanged);
   await persistExistingPageProvenance(unchangedPages, run.id);
   // Known-source pages without a call are settled for free; the LLM budget
@@ -679,6 +693,9 @@ try {
       incrementMetric(metrics, "llm_time_budget_stops");
       return false;
     }
+    // Cloudflare's daily allowance and every Groq quota are used: a claim
+    // would only be refused (in evening runs, about 105 of 130 were).
+    if (llmCapacityExhausted()) return "LLM_PROVIDER_EXHAUSTED";
     claimedLlmCalls += 1;
     return true;
   };
@@ -689,6 +706,7 @@ try {
     && item.candidate.provenance.every((entry) => entry.provider === "source_monitor");
   seriesDeadline = Date.now() + config.seriesTimeBudgetSeconds * 1000;
   const seriesResults = await mapPool(fetched.filter(isSeriesItem), config.seriesConcurrency, (item) => processSeriesItem(item));
+  endPhase("series");
   const llmFallback = seriesResults.filter((entry) => entry.needsLlm).map((entry) => entry.item);
   const seriesPages = seriesResults.filter((entry) => !entry.needsLlm).map((entry) => entry.result);
   const otherPages = await mapPool(
@@ -725,6 +743,7 @@ try {
     },
   );
 
+  endPhase("llm");
   const processedPages = [...seriesPages, ...otherPages];
   const successfulPages = processedPages.filter((item) => item.processed);
   const deduped = dedupeOpportunitiesDetailed(
@@ -748,8 +767,10 @@ try {
   // Mark pages processed as soon as their records are stored, so a later
   // bookkeeping failure never makes the next run re-extract (and re-pay for)
   // the same pages.
+  endPhase("ingest");
   await markPagesProcessed(settledPages);
   await markDiscoveredUrlsProcessed(settledPages);
+  endPhase("mark_processed");
   for (const item of refusedPages) {
     await deferPageProcessing(item.page, "INGEST_REFUSED", { hours: 72 }).catch(() => {});
   }
@@ -779,6 +800,7 @@ try {
     recordRejection(metrics, "TEMPORAL_FAILED");
     console.error(`Temporal observations failed: ${String(error.message).slice(0, 2000)}`);
   }
+  endPhase("history");
   const newSources = await registerProductiveSources(storedRecords);
   const sourceYield = await creditKnownSourceYield(
     storedRecords,
@@ -794,6 +816,7 @@ try {
     settledPages,
   );
 
+  endPhase("source_yield");
   await finishRun(run.id, metricsRunPatch(metrics));
   console.log(JSON.stringify({
     status: "succeeded",
@@ -804,6 +827,7 @@ try {
     new_gap_urls: newGapUrls,
     source_yield: sourceYield,
     temporal,
+    phase_seconds: phaseSeconds,
     ...summarizeMetrics(metrics),
   }));
 } catch (error) {

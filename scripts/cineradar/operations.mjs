@@ -1,9 +1,13 @@
 import { createHash } from "node:crypto";
 
+import { mapPool } from "./http.mjs";
 import { canonicalizeUrl } from "./web-validation.mjs";
 import { supabase } from "./supabase.mjs";
 
 export const PROCESSOR_VERSION = "cineradar-v5.1";
+// Independent single-row writes (one page, one source) sent a few at a time:
+// one after another, they took about half of a discovery run.
+export const BOOKKEEPING_CONCURRENCY = 8;
 
 function quotedInValue(value) {
   return `"${String(value).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
@@ -124,12 +128,12 @@ export async function recordFetchFailure(url, error, existing = null) {
   });
 }
 
-export async function markPagesProcessed(items) {
-  for (const item of items) {
+export async function markPagesProcessed(items, { client = supabase } = {}) {
+  await mapPool(items, BOOKKEEPING_CONCURRENCY, async (item) => {
     const canonicalUrl = canonicalizeUrl(item.page?.inputUrl ?? item.page?.finalUrl);
-    if (!canonicalUrl) continue;
+    if (!canonicalUrl) return;
     const processedAt = new Date().toISOString();
-    await supabase(`url_fetch_cache?canonical_url=eq.${encodeURIComponent(canonicalUrl)}`, {
+    await client(`url_fetch_cache?canonical_url=eq.${encodeURIComponent(canonicalUrl)}`, {
       method: "PATCH",
       prefer: "return=minimal",
       body: JSON.stringify({
@@ -139,7 +143,7 @@ export async function markPagesProcessed(items) {
         updated_at: processedAt,
       }),
     });
-  }
+  });
 }
 
 export async function deferPageProcessing(page, reason, { hours = 24 } = {}) {
