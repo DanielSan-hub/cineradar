@@ -90,7 +90,8 @@ if (apply && deduped.records.length) {
   summary.inserted = result.inserted;
   summary.updated = result.updated;
   incrementMetric(metrics, "stored", result.stored);
-  await persistProvenance(deduped.records, result.records, run.id);
+  if (result.rejected.length) recordRejection(metrics, "INGEST_REFUSED", result.rejected.length);
+  await persistProvenance(result.accepted, result.records, run.id);
 }
 if (apply && funders.size) {
   const known = new Set();

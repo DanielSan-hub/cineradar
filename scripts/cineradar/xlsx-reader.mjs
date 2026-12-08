@@ -3,6 +3,8 @@ import { posix } from "node:path";
 
 import { strFromU8, unzipSync } from "fflate";
 
+import { htmlCodePoint } from "../../lib/text-safety.mjs";
+
 const MAX_WORKBOOK_BYTES = 100 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 const XML_PREFIX = "(?:[A-Za-z_][\\w.-]*:)?";
@@ -14,8 +16,8 @@ function decodeXml(value) {
     .replaceAll("&quot;", '"')
     .replaceAll("&apos;", "'")
     .replaceAll("&amp;", "&")
-    .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCodePoint(Number.parseInt(code, 16)))
-    .replace(/&#([0-9]+);/g, (_, code) => String.fromCodePoint(Number.parseInt(code, 10)));
+    .replace(/&#x([0-9a-f]+);/gi, (_, code) => htmlCodePoint(Number.parseInt(code, 16)))
+    .replace(/&#([0-9]+);/g, (_, code) => htmlCodePoint(Number.parseInt(code, 10)));
 }
 
 function attributes(fragment) {

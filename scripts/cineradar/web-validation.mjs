@@ -1,6 +1,7 @@
 import { isAiSource } from "./call-signal.mjs";
 import { config } from "./config.mjs";
 import { BLOCKED_HOSTS } from "./registry-seeds.mjs";
+import { htmlCodePoint } from "../../lib/text-safety.mjs";
 
 /**
  * Hosts that refuse automated access (FilmFreeway's bot challenge). They are
@@ -142,9 +143,9 @@ function decodeHtml(value) {
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&nbsp;/gi, " ")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
+    .replace(/&#(\d+);/g, (_, code) => htmlCodePoint(Number(code)))
     .replace(/&#x([0-9a-f]+);/gi, (_, code) =>
-      String.fromCodePoint(Number.parseInt(code, 16)),
+      htmlCodePoint(Number.parseInt(code, 16)),
     );
 }
 
@@ -201,6 +202,8 @@ export function canonicalizeUrl(value, baseUrl) {
 export function plainText(html) {
   return decodeHtml(
     String(html ?? "")
+      // NUL bytes (binary or UTF-16 bodies served as text) cannot be stored.
+      .replaceAll("\u0000", "")
       .replace(/<!--([\s\S]*?)-->/g, " ")
       .replace(/<(script|style|noscript|svg|template)\b[\s\S]*?<\/\1>/gi, " ")
       .replace(/<br\s*\/?\s*>/gi, "\n")

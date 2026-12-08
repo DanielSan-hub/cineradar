@@ -294,7 +294,8 @@ if (apply && deduped.records.length) {
   report.inserted = result.inserted;
   report.updated = result.updated;
   incrementMetric(metrics, "stored", result.stored);
-  await persistProvenance(deduped.records, result.records, run.id);
+  if (result.rejected.length) recordRejection(metrics, "INGEST_REFUSED", result.rejected.length);
+  await persistProvenance(result.accepted, result.records, run.id);
 }
 if (apply) await finishRun(run.id, { ...metricsRunPatch(metrics), status: "succeeded" });
 console.log(JSON.stringify({ ...report, metrics: summarizeMetrics(metrics) }, null, 2));

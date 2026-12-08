@@ -5,6 +5,7 @@ import {
   INTEGRITY_OPPORTUNITY_FIELDS,
   reviewRequiredForAutomatedIngest,
 } from "../../lib/ingest-payload.mjs";
+import { postgresSafeBody } from "../../lib/text-safety.mjs";
 
 const INTEGRITY_FIELDS = new Set(INTEGRITY_OPPORTUNITY_FIELDS);
 
@@ -66,13 +67,17 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * One PostgREST request. A dropped connection ("fetch failed") or a gateway
  * hiccup (429/500/502/503/504) is retried up to three times with backoff: a
  * single transient network error used to abort a 30-minute monitor run.
+ * Every JSON body loses the characters PostgreSQL refuses (NUL, unpaired
+ * surrogates) on the way out. A failed request throws an Error carrying the
+ * HTTP `status` and the PostgreSQL/PostgREST `pgCode`.
  */
 export async function supabase(path, init = {}, { request = supabaseResponse, wait = sleep } = {}) {
+  const sent = typeof init.body === "string" ? { ...init, body: postgresSafeBody(init.body) } : init;
   for (let attempt = 1; ; attempt += 1) {
     let response;
     let detail;
     try {
-      response = await request(path, init);
+      response = await request(path, sent);
       // A reset after headers (or a truncated JSON body) is still a failed
       // request. Previously this happened outside the retry protection.
       if (response.ok) return await parseSupabasePayload(response);
@@ -86,8 +91,61 @@ export async function supabase(path, init = {}, { request = supabaseResponse, wa
       await wait(1000 * 2 ** (attempt - 1));
       continue;
     }
-    throw new Error(`Supabase ${response.status}: ${detail}`);
+    const error = new Error(`Supabase ${response.status}: ${detail}`);
+    error.status = response.status;
+    try {
+      error.pgCode = JSON.parse(detail)?.code ?? null;
+    } catch {
+      error.pgCode = null;
+    }
+    throw error;
   }
+}
+
+/**
+ * Whether PostgreSQL refused a value of one row (class 22: invalid text,
+ * number or date; class 23: a constraint) rather than the request itself
+ * (unknown column, permissions, a server fault).
+ */
+export function isRowLevelError(error) {
+  return /^2[23]/.test(String(error?.pgCode ?? ""));
+}
+
+/**
+ * POST rows in chunks; a chunk refused because of one row's value is split
+ * until that row stands alone, and the row is set aside instead of failing
+ * the others. Without this, one bad value stopped every record of a run from
+ * being stored, the pages were never marked processed, and the next run met
+ * the same row again.
+ *
+ * @param {object[]} rows
+ * @param {(batch: object[]) => Promise<object[] | null>} send
+ */
+export async function postIsolatingRejectedRows(rows, send, { chunk = 200 } = {}) {
+  const stored = [];
+  const rejected = [];
+  async function post(batch) {
+    try {
+      stored.push(...(await send(batch) ?? []));
+    } catch (error) {
+      if (!isRowLevelError(error)) throw error;
+      if (batch.length === 1) {
+        rejected.push({ row: batch[0], error });
+        return;
+      }
+      const middle = Math.ceil(batch.length / 2);
+      await post(batch.slice(0, middle));
+      await post(batch.slice(middle));
+    }
+  }
+  for (let index = 0; index < rows.length; index += chunk) {
+    await post(rows.slice(index, index + chunk));
+  }
+  // Most rows refused is a bug in the payload or the schema, not bad pages.
+  if (rejected.length > Math.max(5, rows.length / 2)) {
+    throw new Error(`Most rows were refused (${rejected.length}/${rows.length}): ${rejected[0].error.message}`);
+  }
+  return { stored, rejected };
 }
 
 export async function parseSupabasePayload(response) {
@@ -305,7 +363,7 @@ function collapseLegacySourceConflicts(records) {
 }
 
 export async function ingest(records, { temporalProjection = false } = {}) {
-  if (!records.length) return { records: [], stored: 0, inserted: 0, updated: 0, legacyCollapsed: 0, insertedCanonicalKeys: [] };
+  if (!records.length) return { records: [], stored: 0, inserted: 0, updated: 0, legacyCollapsed: 0, insertedCanonicalKeys: [], accepted: [], rejected: [] };
   if (config.ingestUrl && config.ingestSecret && !temporalProjection) {
     const response = await fetchWithTimeout(config.ingestUrl, {
       method: "POST",
@@ -325,6 +383,8 @@ export async function ingest(records, { temporalProjection = false } = {}) {
       legacyCollapsed: 0,
       insertedCanonicalKeys: Array.isArray(body.insertedCanonicalKeys)
         ? body.insertedCanonicalKeys : [],
+      accepted: records,
+      rejected: [],
     };
   }
 
@@ -349,21 +409,35 @@ export async function ingest(records, { temporalProjection = false } = {}) {
     integrity,
     reviewGate: temporalProjection,
   });
-  const storedRecords = await supabase(`opportunities?on_conflict=${conflictField}`, {
-    method: "POST",
-    prefer: "resolution=merge-duplicates,return=representation",
-    body: JSON.stringify(prepared),
-  });
-  const updated = prepared.filter((record) => existingByKey.has(record[conflictField])).length;
+  const { stored: storedRecords, rejected } = await postIsolatingRejectedRows(prepared, (batch) =>
+    supabase(`opportunities?on_conflict=${conflictField}`, {
+      method: "POST",
+      prefer: "resolution=merge-duplicates,return=representation",
+      body: JSON.stringify(batch),
+    }));
+  const rejectedKeys = new Set(rejected.map(({ row }) => row[conflictField]));
+  for (const { row, error } of rejected) {
+    console.warn(`Ingest refused ${row.source_url ?? row[conflictField]}: ${String(error.message).slice(0, 300)}`);
+  }
+  const written = prepared.filter((record) => !rejectedKeys.has(record[conflictField]));
+  const updated = written.filter((record) => existingByKey.has(record[conflictField])).length;
   return {
     records: storedRecords,
     stored: storedRecords.length,
-    inserted: prepared.length - updated,
+    inserted: written.length - updated,
     updated,
     legacyCollapsed: records.length - input.length,
-    insertedCanonicalKeys: prepared
+    insertedCanonicalKeys: written
       .filter((record) => !existingByKey.has(record[conflictField]))
       .map((record) => record.canonical_key)
       .filter(Boolean),
+    // Input records that were stored, for provenance and history; refused
+    // ones are reported so their pages can be retried later.
+    accepted: records.filter((record) => !rejectedKeys.has(record[conflictField])),
+    rejected: rejected.map(({ row, error }) => ({
+      canonical_key: row.canonical_key ?? null,
+      source_url: row.source_url ?? null,
+      error: String(error.message).slice(0, 1000),
+    })),
   };
 }

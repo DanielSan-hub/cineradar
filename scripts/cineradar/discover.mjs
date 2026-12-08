@@ -736,23 +736,34 @@ try {
   incrementMetric(metrics, "inserted", result.inserted);
   incrementMetric(metrics, "updated", result.updated);
   incrementMetric(metrics, "duplicates", result.legacyCollapsed);
-  await persistProvenance(deduped.records, result.records, run.id);
+  // A record the database refused (logged by ingest) leaves its page queued
+  // for a later retry instead of failing every other record of the run.
+  const storedRecords = result.accepted;
+  if (result.rejected.length) recordRejection(metrics, "INGEST_REFUSED", result.rejected.length);
+  const refusedKeys = new Set(result.rejected.map((entry) => entry.canonical_key));
+  const refusedPages = successfulPages.filter((item) =>
+    item.records.some((record) => refusedKeys.has(record.canonical_key)));
+  const settledPages = successfulPages.filter((item) => !refusedPages.includes(item));
+  await persistProvenance(storedRecords, result.records, run.id);
   // Mark pages processed as soon as their records are stored, so a later
   // bookkeeping failure never makes the next run re-extract (and re-pay for)
   // the same pages.
-  await markPagesProcessed(successfulPages);
-  await markDiscoveredUrlsProcessed(successfulPages);
+  await markPagesProcessed(settledPages);
+  await markDiscoveredUrlsProcessed(settledPages);
+  for (const item of refusedPages) {
+    await deferPageProcessing(item.page, "INGEST_REFUSED", { hours: 72 }).catch(() => {});
+  }
   // Temporal history is secondary bookkeeping: records and processed pages are
   // already stored. A failure here is recorded on the run (TEMPORAL_FAILED)
   // and logged instead of failing the whole discovery.
   let temporal = null;
   try {
     temporal = await persistTemporalObservations(
-      deduped.records,
+      storedRecords,
       result.records,
       run.id,
       {
-        pageEvidence: successfulPages.flatMap((item) =>
+        pageEvidence: settledPages.flatMap((item) =>
           [item.page.inputUrl, item.page.finalUrl]
             .filter(Boolean)
             .map((url) => ({
@@ -768,19 +779,19 @@ try {
     recordRejection(metrics, "TEMPORAL_FAILED");
     console.error(`Temporal observations failed: ${String(error.message).slice(0, 2000)}`);
   }
-  const newSources = await registerProductiveSources(deduped.records);
+  const newSources = await registerProductiveSources(storedRecords);
   const sourceYield = await creditKnownSourceYield(
-    deduped.records,
+    storedRecords,
     result.insertedCanonicalKeys,
-    successfulPages,
+    settledPages,
   );
   await persistDiscoveryYield(
     batches,
     discoveredCandidates,
-    deduped.records,
+    storedRecords,
     result.insertedCanonicalKeys,
     newSources,
-    successfulPages,
+    settledPages,
   );
 
   await finishRun(run.id, metricsRunPatch(metrics));

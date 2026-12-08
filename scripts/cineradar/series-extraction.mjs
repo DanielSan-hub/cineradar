@@ -10,6 +10,7 @@
 import { isAiFilmText } from "./call-signal.mjs";
 import { huntDeadline, isApplyPage, NOT_A_SUBMISSION } from "./deadline-hunt.mjs";
 import { hostOf } from "./registry-seeds.mjs";
+import { htmlCodePoint } from "../../lib/text-safety.mjs";
 
 // Families whose sources are one organizer's own site (not listings).
 export const SERIES_FAMILIES = Object.freeze(new Set([
@@ -177,7 +178,7 @@ export function nameFitsHost(name, url) {
 
 function decodeBasicEntities(value) {
   return String(value ?? "").replace(/&amp;/g, "&").replace(/&#0?39;|&rsquo;|&apos;/g, "'").replace(/&quot;/g, "\"").replace(/&nbsp;/g, " ")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)));
+    .replace(/&#(\d+);/g, (_, code) => htmlCodePoint(Number(code)));
 }
 
 /** The page's main heading (h1), as text. */
