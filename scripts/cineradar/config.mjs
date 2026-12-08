@@ -67,6 +67,8 @@ export const config = {
   discoveryQueryLimit: boundedNumber("DISCOVERY_QUERY_LIMIT", 4, { min: 0, max: 24, integer: true }),
   discoveryResultLimit: boundedNumber("DISCOVERY_RESULT_LIMIT", 5, { min: 1, max: 10, integer: true }),
   maxLlmCalls: boundedNumber("MAX_LLM_CALLS_PER_RUN", 24, { min: 0, max: 200, integer: true }),
+  // Days before the LLM reads the same page again (0 = no wait); see llm-reread.mjs.
+  llmRereadDays: boundedNumber("LLM_REREAD_DAYS", 7, { min: 0, max: 30, integer: true }),
   // Pages reaching discovery already passed the free call-signal gate.
   freeProcessingLimit: boundedNumber("FREE_PROCESSING_LIMIT", 40, { min: 1, max: 3000, integer: true }),
   timeoutMs: boundedNumber("HTTP_TIMEOUT_MS", 12000, { min: 1000, max: 30000, integer: true }),

@@ -102,3 +102,80 @@ test("history is written for several hosts at once, one host's records in order"
     assert.deepEqual(order.filter((url) => url.host === host).map((url) => url.pathname), ["/calls/1", "/calls/2", "/calls/3"]);
   }
 });
+
+test("the last LLM reading of each page comes from the cost ledger, page by page", async () => {
+  const { loadRecentLlmReads } = await import("../scripts/cineradar/llm-reread.mjs");
+  const now = Date.parse("2026-12-08T12:00:00Z");
+  const first = Array.from({ length: 1000 }, (_, index) => ({
+    occurred_at: "2026-12-02T06:00:00Z",
+    source_url: `https://list.example/call-${index}`,
+  }));
+  const second = [
+    { occurred_at: "2026-12-06T06:00:00Z", source_url: "https://list.example/call-7" },
+    { occurred_at: "2026-12-05T06:00:00Z", source_url: "https://WWW.Volatile.example/page#top" },
+    { occurred_at: "2026-12-07T06:00:00Z", source_url: null },
+  ];
+  const paths = [];
+  const reads = await loadRecentLlmReads({
+    days: 7,
+    now,
+    client: async (path) => { paths.push(path); return paths.length === 1 ? first : second; },
+  });
+  assert.equal(paths.length, 2);
+  assert.match(paths[0], /occurred_at=gte\.2026-12-01T12%3A00%3A00\.000Z/);
+  assert.match(paths[1], /offset=1000$/);
+  assert.equal(reads.size, 1001);
+  assert.equal(reads.get("https://list.example/call-7"), Date.parse("2026-12-06T06:00:00Z"), "the latest reading wins");
+  assert.ok(reads.has("https://www.volatile.example/page"), "URLs are compared in canonical form");
+  assert.equal((await loadRecentLlmReads({ days: 0, client: async () => { throw new Error("not called"); } })).size, 0);
+});
+
+test("a page waits the configured days after its last LLM reading", async () => {
+  const { hoursUntilReread } = await import("../scripts/cineradar/llm-reread.mjs");
+  const now = Date.parse("2026-12-08T12:00:00Z");
+  const reads = new Map([
+    ["https://list.example/recent", Date.parse("2026-12-06T12:00:00Z")],
+    ["https://list.example/old", Date.parse("2026-12-01T11:00:00Z")],
+  ]);
+  const options = { days: 7, now };
+  assert.equal(hoursUntilReread(reads, { finalUrl: "https://list.example/recent" }, options), 5 * 24);
+  assert.equal(hoursUntilReread(reads, { inputUrl: "https://list.example/recent#x", finalUrl: "https://list.example/moved" }, options), 5 * 24);
+  assert.equal(hoursUntilReread(reads, { finalUrl: "https://list.example/old" }, options), null);
+  assert.equal(hoursUntilReread(reads, { finalUrl: "https://list.example/never" }, options), null);
+  assert.equal(hoursUntilReread(reads, { finalUrl: "https://list.example/recent" }, { days: 0, now }), null);
+});
+
+test("the LLM claim sees the page, and a recently read page is refused by name", async () => {
+  const page = {
+    inputUrl: "https://news.example/story", finalUrl: "https://news.example/story", status: "verified",
+    httpStatus: 200, checkedAt: "2026-12-08T00:00:00.000Z", links: [], linkRecords: [],
+    text: "Several festivals announced open calls for short films this season. Filmmakers can submit their work to competitions around the world; details vary by event and are listed on each organizer's website.",
+  };
+  const metrics = createRunMetrics("discovery");
+  let seen = null;
+  await assert.rejects(
+    processFetchedPage({ page, title: "Story", sourceType: "press", metrics, claimLlmCall: (claimed) => { seen = claimed; return "LLM_RECENTLY_READ"; } }),
+    (error) => error.code === "LLM_RECENTLY_READ" && /read this page a few days ago/.test(error.message),
+  );
+  assert.equal(seen, page);
+  assert.deepEqual(metrics.rejection_reasons, { LLM_RECENTLY_READ: 1 });
+});
+
+test("a monitor fetch does not end a page's wait for the LLM", async () => {
+  const { observeFetchedPage } = await import("../scripts/cineradar/operations.mjs");
+  const page = { inputUrl: "https://volatile.example/", finalUrl: "https://volatile.example/", text: "views: 9270", checkedAt: new Date().toISOString() };
+  const observe = async (existing) => {
+    let body;
+    await observeFetchedPage(page, { existing, client: async (_path, init) => { [body] = JSON.parse(init.body); return [body]; } });
+    return body;
+  };
+  const future = new Date(Date.now() + 3 * 86_400_000).toISOString();
+  const waiting = await observe({ content_hash: "old", last_error: "LLM_RECENTLY_READ", next_retry_at: future });
+  assert.equal(waiting.next_retry_at, future);
+  assert.equal(waiting.last_error, "LLM_RECENTLY_READ");
+  const over = await observe({ content_hash: "old", last_error: "LLM_RECENTLY_READ", next_retry_at: new Date(Date.now() - 1000).toISOString() });
+  assert.equal(over.next_retry_at, null);
+  assert.equal(over.last_error, null);
+  const other = await observe({ content_hash: "old", last_error: "LLM_RUN_LIMIT", next_retry_at: future });
+  assert.equal(other.next_retry_at, null, "other deferrals keep their current behaviour");
+});

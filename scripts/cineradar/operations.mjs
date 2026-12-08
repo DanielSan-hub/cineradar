@@ -34,14 +34,18 @@ export async function fetchUrlCache(urls) {
 
 export async function observeFetchedPage(
   page,
-  { sourceId = null, existing = null } = {},
+  { sourceId = null, existing = null, client = supabase } = {},
 ) {
   const canonicalUrl = canonicalizeUrl(page.inputUrl ?? page.finalUrl);
   if (!canonicalUrl) throw new Error("Cannot cache a page without a canonical URL");
   const contentHash = pageContentHash(page);
   const changed = existing?.content_hash !== contentHash;
   const checkedAt = page.checkedAt ?? new Date().toISOString();
-  const [stored] = await supabase("url_fetch_cache?on_conflict=canonical_url", {
+  // The wait before the LLM reads a page again does not end because the
+  // monitor fetched the page in the meantime (see llm-reread.mjs).
+  const waitingForReread = existing?.last_error === "LLM_RECENTLY_READ"
+    && Date.parse(existing.next_retry_at) > Date.now();
+  const [stored] = await client("url_fetch_cache?on_conflict=canonical_url", {
     method: "POST",
     prefer: "resolution=merge-duplicates,return=representation",
     body: JSON.stringify([{
@@ -56,8 +60,8 @@ export async function observeFetchedPage(
       last_checked_at: checkedAt,
       last_changed_at: changed ? checkedAt : existing?.last_changed_at ?? checkedAt,
       consecutive_failures: 0,
-      next_retry_at: null,
-      last_error: null,
+      next_retry_at: waitingForReread ? existing.next_retry_at : null,
+      last_error: waitingForReread ? existing.last_error : null,
       updated_at: checkedAt,
     }]),
   });

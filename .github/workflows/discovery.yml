@@ -64,6 +64,10 @@ jobs:
           EXA_MONTHLY_BUDGET_EUR: "9"
           EXA_MONTHLY_TARGET_EUR: "7"
           MAX_LLM_CALLS_PER_RUN: "130"
+          # The LLM reads the same page again only after this many days
+          # (owner, 2026-12-08): over half of its calls re-read pages whose
+          # text differs on every visit. 0 turns the wait off.
+          LLM_REREAD_DAYS: "7"
           DISCOVERY_LLM_TIME_BUDGET_SECONDS: "720"
           FREE_PROCESSING_LIMIT: "1500"
           PAGE_FETCH_CONCURRENCY: "12"

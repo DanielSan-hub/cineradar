@@ -16,6 +16,7 @@ import { isAiFilmText, isAiSource, scoreCallSignal } from "./call-signal.mjs";
 import { admitDiscoveryCandidates } from "./discovery-candidates.mjs";
 import { fetchWithTimeout, mapPool } from "./http.mjs";
 import { llmCapacityExhausted } from "./llm.mjs";
+import { hoursUntilReread, loadRecentLlmReads, LLM_RECENTLY_READ } from "./llm-reread.mjs";
 import { dedupeOpportunitiesDetailed } from "./normalization.mjs";
 import {
   BOOKKEEPING_CONCURRENCY,
@@ -687,7 +688,13 @@ try {
   // Groq's free tier is paced (a few calls a minute): stop starting new
   // extractions after the time budget so the run ends well inside its job.
   const llmDeadline = Date.now() + config.discoveryLlmTimeBudgetSeconds * 1000;
-  const claimLlmCall = () => {
+  // Pages the LLM read in the last few days wait before it reads them again:
+  // more than half of its calls used to re-read pages whose text differs on
+  // every visit, while new pages waited.
+  const rereadDays = config.llmRereadDays;
+  const recentLlmReads = limits.llmLimit > 0 ? await loadRecentLlmReads({ days: rereadDays }) : new Map();
+  const claimLlmCall = (page) => {
+    if (hoursUntilReread(recentLlmReads, page, { days: rereadDays }) !== null) return LLM_RECENTLY_READ;
     if (claimedLlmCalls >= limits.llmLimit) return false;
     if (Date.now() > llmDeadline) {
       incrementMetric(metrics, "llm_time_budget_stops");
@@ -732,12 +739,16 @@ try {
           processed: true,
         };
       } catch (error) {
-        await deferPageProcessing(item.page, error.code ?? "EXTRACTION_FAILED")
+        // A recently read page comes back when its wait is over, not tomorrow.
+        const hours = error.code === LLM_RECENTLY_READ
+          ? hoursUntilReread(recentLlmReads, item.page, { days: rereadDays }) ?? 24
+          : 24;
+        await deferPageProcessing(item.page, error.code ?? "EXTRACTION_FAILED", { hours })
           .catch(() => {});
         if (!error.metricsRecorded) {
           recordRejection(metrics, error.code ?? "EXTRACTION_FAILED");
         }
-        console.warn(`Extraction skipped ${item.page.finalUrl}: ${error.message}`);
+        if (error.code !== LLM_RECENTLY_READ) console.warn(`Extraction skipped ${item.page.finalUrl}: ${error.message}`);
         return { ...item, records: [], processed: false };
       }
     },
